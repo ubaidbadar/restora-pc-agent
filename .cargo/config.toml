@@ -1,0 +1,4 @@
+# The portable Windows EXE must start even on a clean OS without the
+# Visual C++ Redistributable. This also applies to the MSVC Store build.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
