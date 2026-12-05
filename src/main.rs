@@ -1,19 +1,22 @@
-// Release builds on Windows have no console window: the tray icon is the only thing shown.
+// The Windows agent runs without a console or a dedicated app window; Restora PWA is the user interface.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod agent;
 mod backend;
 mod config;
 mod escpos;
+mod launch;
 mod local;
 mod logo;
-mod printers;
 #[cfg(all(windows, not(feature = "store")))]
+mod managed_pwa;
+mod printers;
+#[cfg(windows)]
 mod pwa;
 mod slips;
-mod status;
 #[cfg(windows)]
-mod tray;
+mod startup;
+mod status;
 
 use std::sync::{Arc, Mutex};
 
@@ -72,10 +75,10 @@ fn launched_at_startup() -> bool {
     #[cfg(feature = "store")]
     {
         // Packaged desktop apps expose an explicit StartupTask activation kind.
-        if let Ok(activation) = windows::ApplicationModel::AppInstance::GetActivatedEventArgs() {
-            if let Ok(kind) = activation.Kind() {
-                return kind == windows::ApplicationModel::Activation::ActivationKind::StartupTask;
-            }
+        if let Ok(activation) = windows::ApplicationModel::AppInstance::GetActivatedEventArgs()
+            && let Ok(kind) = activation.Kind()
+        {
+            return kind == windows::ApplicationModel::Activation::ActivationKind::StartupTask;
         }
     }
     false
@@ -83,7 +86,9 @@ fn launched_at_startup() -> bool {
 
 fn main() {
     #[cfg(windows)]
-    let embedded_pid = match embedded_parent(&std::env::args().collect::<Vec<_>>()) {
+    let args = std::env::args().collect::<Vec<_>>();
+    #[cfg(windows)]
+    let embedded_pid = match embedded_parent(&args) {
         Ok(pid) => pid,
         Err(message) => {
             eprintln!("{message}");
@@ -91,35 +96,36 @@ fn main() {
         }
     };
     start_logging();
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        "Restora Agent starting"
+    );
+    std::panic::set_hook(Box::new(|info| tracing::error!("agent panic: {info}")));
     #[cfg(windows)]
     if let Some(parent) = embedded_pid {
         exit_with_parent(parent);
     }
-
-    // Portable Windows builds can silently provision Restora as an Edge PWA.
-    // Do not touch Edge from the Electron-owned engine, or from a Store MSIX:
-    // MSIX virtualizes HKCU registry writes.
+    #[cfg(windows)]
+    let interactive = embedded_pid.is_none()
+        && !launched_at_startup()
+        && !args.iter().any(|arg| arg == "--headless");
     #[cfg(all(windows, not(feature = "store")))]
-    if embedded_pid.is_none() {
-        let args = std::env::args().collect::<Vec<_>>();
-        if args.iter().any(|arg| arg == "--remove-managed-pwa") {
-            if let Err(error) = pwa::configure(false) {
-                tracing::error!("unable to remove Restora PWA policy: {error}");
+    if interactive {
+        let remove = args.iter().any(|arg| arg == "--remove-managed-pwa");
+        let install = args.iter().any(|arg| arg == "--install-managed-pwa");
+        if remove && install {
+            tracing::error!("Choose only one managed PWA maintenance command");
+            std::process::exit(2);
+        }
+        if remove || install {
+            if let Err(error) = managed_pwa::configure(install) {
+                tracing::error!("Could not update the Restora managed Edge PWA policy: {error}");
+                std::process::exit(1);
             }
             return;
-        }
-        if args.iter().any(|arg| arg == "--install-managed-pwa") {
-            if let Err(error) = pwa::configure(true) {
-                tracing::error!("unable to install Restora PWA policy: {error}");
-            }
-            return;
-        }
-        if let Err(error) = pwa::ensure_installed() {
-            tracing::warn!("Restora PWA provisioning skipped: {error}");
         }
     }
-    #[cfg(windows)]
-    let interactive = embedded_pid.is_none() && !launched_at_startup();
+
     // The Restora pages allowed to call the agent; RESTORA_ORIGINS (comma separated) replaces them.
     let origins = std::env::var("RESTORA_ORIGINS")
         .unwrap_or_else(|_| "https://app.restora.live,https://dev-app.restora.live,https://restora-live.web.app,https://restora-live.firebaseapp.com,https://restora-live-dev.web.app,https://restora-live-dev.firebaseapp.com,http://localhost:3000".to_string())
@@ -133,11 +139,18 @@ fn main() {
     let listener = match runtime.block_on(tokio::net::TcpListener::bind(local::ADDRESS)) {
         Ok(listener) => listener,
         Err(err) => {
-            // Most likely the agent is already running: open Restora instead of another agent window.
+            // The agent is already running: a second launch opens the existing Restora PWA instead of a browser tab.
             tracing::error!("cannot listen on {}: {err}", local::ADDRESS);
             #[cfg(windows)]
             if interactive {
-                tray::open(&local::printer_settings_url());
+                pwa::open(
+                    &local::app_url(),
+                    if config::load().is_some() {
+                        "/orders"
+                    } else {
+                        "/settings/printers"
+                    },
+                );
             }
             #[cfg(not(windows))]
             local::open_setup();
@@ -145,42 +158,40 @@ fn main() {
         }
     };
     tracing::info!("listening on http://{}", local::ADDRESS);
-    runtime.spawn(backend::run(agent.clone()));
     let paired = agent.paired();
-    #[cfg(windows)]
-    let agent_for_tray = agent.clone();
+    runtime.spawn(backend::run(agent.clone()));
     runtime.spawn(async move {
         axum::serve(listener, local::router(agent, origins))
             .await
             .unwrap()
     });
-    // Interactive launch opens Restora. Windows auto-start stays in the tray
-    // without opening a browser every time the employee signs in.
+
     #[cfg(windows)]
     if interactive {
-        if paired {
-            tray::open(&local::app_url());
-        } else {
-            tray::open(&local::printer_settings_url());
+        // Portable builds retain the user's existing Start-with-Windows opt-out. Store builds use StartupTask.
+        startup::ensure_autostart();
+        #[cfg(not(feature = "store"))]
+        if let Err(error) = managed_pwa::ensure_installed() {
+            tracing::warn!("Restora managed Edge PWA provisioning skipped: {error}");
         }
+        pwa::open(
+            &local::app_url(),
+            if paired {
+                "/orders"
+            } else {
+                "/settings/printers"
+            },
+        );
     }
     #[cfg(not(windows))]
     if !paired {
         local::open_setup();
     }
 
+    // The agent is a background printing service. The PWA is the only staff-facing application.
     #[cfg(windows)]
-    if embedded_pid.is_some() {
-        // Electron owns this process: no tray, browser window, Run-key autostart or
-        // standalone installer. The parent-handle watcher stops us on owner exit.
-        runtime.block_on(std::future::pending::<()>());
-    } else {
-        tray::run(
-            &format!("http://{}", local::ADDRESS),
-            &local::app_url(),
-            agent_for_tray,
-        );
-    }
+    runtime.block_on(std::future::pending::<()>());
+
     // Elsewhere (development) the agent runs until it is stopped.
     #[cfg(not(windows))]
     runtime.block_on(tokio::signal::ctrl_c()).ok();
