@@ -174,8 +174,13 @@ try {
         Start-Service Spooler -ErrorAction Stop
         (Get-Service Spooler).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
     }
-    Until 'local queue visible after spooler restart' { (Get-Names) -contains $nameLocal } 50
-    Note 'spooler_restart' 'Actual Windows Print Spooler stop/restart completed; agent stayed responsive'
+    # A brand-new queue after the restart cannot be present in a cached snapshot.
+    $nameRecovery = 'Restora CI Recovery ' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    Add-Printer -Name $nameRecovery -DriverName $driver.Name -PortName $localPort -ErrorAction Stop
+    $createdQueues += $nameRecovery
+    Until 'fresh discovery sees new queue after spooler restart' { (Get-Names) -contains $nameRecovery } 50
+    Until 'original queue visible after spooler restart' { (Get-Names) -contains $nameLocal } 50
+    Note 'spooler_restart' 'Actual Windows Print Spooler restarted; a new queue proved fresh discovery'
 
     # The WPP query is a real WinRT call. Windows Server 2022 is expected to
     # return unknown; it must never manufacture false from missing policy keys.

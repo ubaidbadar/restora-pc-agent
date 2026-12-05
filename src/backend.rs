@@ -14,7 +14,10 @@ use std::{
 /// Give up a job after persistent spooler errors; the server then shows it as failed.
 const GIVE_UP: Duration = Duration::from_secs(15 * 60);
 const POLL: Duration = Duration::from_secs(2);
-const REPORT_PRINTERS: Duration = Duration::from_secs(5 * 60);
+// Keep stable evidence fresh for clients using the agent's 90-second age limit.
+const REPORT_PRINTERS: Duration = Duration::from_secs(45);
+const SCAN_PRINTERS: Duration = Duration::from_secs(30);
+const PRINTER_REVISION: &str = "X-Restora-Printer-Revision";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -161,7 +164,7 @@ fn printer_fingerprint(
         names,
         statuses
             .iter()
-            .map(|p| (&p.system_name, p.state, p.source))
+            .map(|p| (&p.system_name, &p.port, p.state, p.source))
             .collect::<Vec<_>>(),
         wpp,
     ))
@@ -172,9 +175,40 @@ fn report_due(previous: &str, next: &str, elapsed: Duration) -> bool {
     previous != next || elapsed >= REPORT_PRINTERS
 }
 
+fn status_retry_delay(failures: u32) -> Duration {
+    Duration::from_secs((4_u64 << failures.saturating_sub(1).min(3)).min(30))
+}
+
+fn same_pairing(agent: &Agent, config: &Config) -> bool {
+    agent
+        .config
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|current| current.token == config.token && current.api == config.api)
+}
+
+// A timeout on spawn_blocking does not cancel Winspool. Monitor the same
+// synchronous call until completion so a slow, successful result is not lost.
+type ScanResult = (
+    Result<Vec<crate::printer_state::WinPrinter>, String>,
+    Option<Vec<String>>,
+    Option<bool>,
+);
+
+async fn take_finished<T>(
+    job: &mut Option<tokio::task::JoinHandle<T>>,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    if job.as_ref().is_some_and(|handle| handle.is_finished()) {
+        Some(job.take()?.await)
+    } else {
+        None
+    }
+}
+
 /// Polling and Windows printer reporting remain responsive while one physical
 /// printer/driver stalls. At most one oldest pending job per printer is active.
-/// The permit lives on the synchronous worker, not on the timed-out async
+/// The permit lives on the synchronous worker, not on the async
 /// caller. Dropping a Tokio JoinHandle does not cancel a blocking Win32 call.
 struct DiscoveryPermit(Arc<AtomicBool>);
 
@@ -196,63 +230,67 @@ impl Drop for DiscoveryPermit {
 
 pub async fn monitor_printers(agent: Arc<Agent>) {
     let mut reported = Instant::now() - REPORT_PRINTERS;
-    let mut scanned = Instant::now() - Duration::from_secs(30);
+    let mut scanned = Instant::now() - SCAN_PRINTERS;
+    let mut discovery: Option<tokio::task::JoinHandle<ScanResult>> = None;
     let mut last_sent = String::new();
-    let mut last_pairing = String::new();
+    let mut last_pairing: Option<(String, String)> = None;
+    let mut failures = 0_u32;
+    let mut next_report = Instant::now();
 
     loop {
         tokio::time::sleep(POLL).await;
-        // Poll every 30 seconds as a fallback; Windows events and print failures set
-        // refresh_pending for the next loop (normally within two seconds).
-        let must_scan = scanned.elapsed() >= Duration::from_secs(30)
-            || agent.refresh_pending.swap(false, Ordering::AcqRel);
-        if must_scan {
-            scanned = Instant::now();
-            if let Some(permit) = DiscoveryPermit::acquire(agent.discovery_busy.clone()) {
-                let discovered = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    tokio::task::spawn_blocking(move || {
-                        let _permit = permit;
-                        let queues = printers::list();
-                        #[cfg(windows)]
-                        let interfaces = match crate::usb_pnp::list_present() {
-                            Ok(interfaces) => Some(interfaces),
-                            Err(error) => {
-                                tracing::warn!("USBPRINT PnP discovery failed: {error}");
-                                None
-                            }
-                        };
-                        #[cfg(not(windows))]
-                        let interfaces: Option<Vec<String>> = None;
-                        (
-                            queues,
-                            interfaces,
-                            crate::windows_environment::effective_wpp(),
-                        )
-                    }),
-                )
-                .await;
-                if let Ok(Ok((Ok(queues), interfaces, wpp))) = discovered {
-                    agent.set_windows_printers_with_pnp(queues, interfaces.as_deref());
-                    agent.set_wpp(wpp);
-                } else {
-                    // A timed-out spawn_blocking worker is still executing. The atomic
-                    // gate prevents unbounded additional blocked Win32 calls.
-                    tracing::warn!(
-                        "printer discovery failed or timed out; retaining cached evidence"
-                    );
-                }
+        match take_finished(&mut discovery).await {
+            Some(Ok((Ok(queues), interfaces, wpp))) => {
+                agent.set_windows_printers_with_pnp(queues, interfaces.as_deref());
+                agent.set_wpp(wpp);
             }
+            Some(Ok((Err(error), _, _))) => {
+                tracing::warn!("printer discovery failed; retaining cached evidence: {error}");
+            }
+            Some(Err(error)) => tracing::warn!("printer discovery task failed: {error}"),
+            None => {}
+        }
+
+        if discovery.is_none()
+            && (scanned.elapsed() >= SCAN_PRINTERS || agent.refresh_pending.load(Ordering::Acquire))
+            && let Some(permit) = DiscoveryPermit::acquire(agent.discovery_busy.clone())
+        {
+            // Consume the event only when a scan can actually start.
+            agent.refresh_pending.swap(false, Ordering::AcqRel);
+            scanned = Instant::now();
+            discovery = Some(tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let queues = printers::list();
+                #[cfg(windows)]
+                let interfaces = match crate::usb_pnp::list_present() {
+                    Ok(interfaces) => Some(interfaces),
+                    Err(error) => {
+                        tracing::warn!("USBPRINT PnP discovery failed: {error}");
+                        None
+                    }
+                };
+                #[cfg(not(windows))]
+                let interfaces: Option<Vec<String>> = None;
+                (
+                    queues,
+                    interfaces,
+                    crate::windows_environment::effective_wpp(),
+                )
+            }));
         }
 
         // Even an unpaired PC must populate the local printer list; pairing
         // and network reporting remain gated by a valid Restora token.
         let Some(config) = agent.config.lock().unwrap().clone() else {
+            last_pairing = None;
             continue;
         };
         let url = format!("{}/print-agent", config.api);
-        if last_pairing != config.token {
-            last_pairing = config.token.clone();
+        let pairing = (config.api.clone(), config.token.clone());
+        if last_pairing.as_ref() != Some(&pairing) {
+            last_pairing = Some(pairing);
+            failures = 0;
+            next_report = Instant::now();
             last_sent.clear();
             reported = Instant::now() - REPORT_PRINTERS;
             agent.request_printer_refresh();
@@ -263,7 +301,9 @@ pub async fn monitor_printers(agent: Arc<Agent>) {
         if let Some(names) = agent.windows_printers() {
             let statuses = agent.printer_health().unwrap_or_default();
             let fingerprint = printer_fingerprint(&names, &statuses, agent.wpp());
-            if report_due(&last_sent, &fingerprint, reported.elapsed()) {
+            if Instant::now() >= next_report
+                && report_due(&last_sent, &fingerprint, reported.elapsed())
+            {
                 let reply = agent
                     .http
                     .put(format!("{url}/printers"))
@@ -276,21 +316,29 @@ pub async fn monitor_printers(agent: Arc<Agent>) {
                     }))
                     .send()
                     .await;
-                match reply {
-                    Ok(answer) => match answer.error_for_status() {
-                        Ok(answer) => {
-                            reported = Instant::now();
-                            last_sent = fingerprint;
-                            if let Ok(body) = answer.json::<serde_json::Value>().await
-                                && body["printers"].is_array()
-                                && let Err(error) = agent.set_printers(body["printers"].clone())
-                            {
-                                tracing::warn!("{error}");
-                            }
+                match reply.and_then(reqwest::Response::error_for_status) {
+                    Ok(answer) => {
+                        failures = 0;
+                        next_report = Instant::now();
+                        reported = Instant::now();
+                        last_sent = fingerprint;
+                        // Older backends send settings only in their PUT reply.
+                        // With a revision-aware backend, only the GET updates the settings cache.
+                        if !answer.headers().contains_key(PRINTER_REVISION)
+                            && let Ok(body) = answer.json::<serde_json::Value>().await
+                            && same_pairing(&agent, &config)
+                            && body["printers"].is_array()
+                            && let Err(error) = agent.set_printers(body["printers"].clone())
+                        {
+                            tracing::warn!("{error}");
                         }
-                        Err(error) => tracing::warn!("printer status report rejected: {error}"),
-                    },
-                    Err(error) => tracing::warn!("could not report printers: {error}"),
+                    }
+                    Err(error) => {
+                        failures = failures.saturating_add(1);
+                        let delay = status_retry_delay(failures);
+                        next_report = Instant::now() + delay;
+                        tracing::warn!("could not report printers; retry in {delay:?}: {error}");
+                    }
                 }
             }
         }
@@ -303,12 +351,19 @@ pub async fn run(agent: Arc<Agent>) {
     let trying = Arc::new(Mutex::new(HashMap::<String, Trying>::new()));
     let active_printers = agent.active_printers.clone();
     let mut printer_revision = String::new();
+    let mut last_pairing = None;
 
     loop {
         tokio::time::sleep(POLL).await;
         let Some(config) = agent.config.lock().unwrap().clone() else {
+            last_pairing = None;
             continue;
         };
+        let pairing = (config.api.clone(), config.token.clone());
+        if last_pairing.as_ref() != Some(&pairing) {
+            last_pairing = Some(pairing);
+            printer_revision.clear();
+        }
         let url = format!("{}/print-agent", config.api);
         let response = match agent
             .http
@@ -341,28 +396,10 @@ pub async fn run(agent: Arc<Agent>) {
         // edited printer assignments. GET the settings only when the revision changes.
         let revision = response
             .headers()
-            .get("X-Restora-Printer-Revision")
+            .get(PRINTER_REVISION)
             .and_then(|header| header.to_str().ok())
             .unwrap_or("")
             .to_string();
-        if !revision.is_empty()
-            && revision != printer_revision
-            && let Ok(answer) = agent
-                .http
-                .get(format!("{url}/printers"))
-                .bearer_auth(&config.token)
-                .send()
-                .await
-            && let Ok(answer) = answer.error_for_status()
-            && let Ok(body) = answer.json::<serde_json::Value>().await
-            && body["printers"].is_array()
-        {
-            if let Err(error) = agent.set_printers(body["printers"].clone()) {
-                tracing::warn!("{error}");
-            } else {
-                printer_revision = revision;
-            }
-        }
         let jobs = match response.json::<Vec<Job>>().await {
             Ok(jobs) => jobs,
             Err(error) => {
@@ -395,6 +432,36 @@ pub async fn run(agent: Arc<Agent>) {
                 attempt(job_agent, job_config, job_url, job, job_retries).await;
                 activity.lock().unwrap().remove(&printer);
             });
+        }
+        // Dispatch first. A slow settings endpoint must not delay jobs in this response.
+        if !revision.is_empty()
+            && revision != printer_revision
+            && let Ok(answer) = agent
+                .http
+                .get(format!("{url}/printers"))
+                .timeout(Duration::from_secs(1))
+                .bearer_auth(&config.token)
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+        {
+            // Prefer the revision of the settings we actually got (an edit may
+            // have landed between the jobs response and this request).
+            let fetched_revision = answer
+                .headers()
+                .get(PRINTER_REVISION)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or(&revision)
+                .to_owned();
+            if let Ok(body) = answer.json::<serde_json::Value>().await
+                && same_pairing(&agent, &config)
+                && body["printers"].is_array()
+            {
+                match agent.set_printers(body["printers"].clone()) {
+                    Ok(()) => printer_revision = fetched_revision,
+                    Err(error) => tracing::warn!("{error}"),
+                }
+            }
         }
         // Avoid retaining old retry metadata for jobs the server has removed.
         trying
@@ -445,6 +512,101 @@ mod tests {
         assert!(!busy.load(Ordering::Acquire));
     }
 
+    #[tokio::test]
+    async fn keeps_late_scan_result_without_waiting_on_the_monitor() {
+        let (release, ready) = std::sync::mpsc::channel();
+        let mut discovery = Some(tokio::task::spawn_blocking(move || {
+            ready.recv().unwrap();
+            vec!["Kitchen"]
+        }));
+        assert!(take_finished(&mut discovery).await.is_none());
+        assert!(discovery.is_some());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(result) = take_finished(&mut discovery).await {
+                    assert_eq!(result.unwrap(), vec!["Kitchen"]);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(discovery.is_none());
+    }
+
+    #[test]
+    fn status_backoff_starts_above_job_poll_and_is_bounded() {
+        let delays: Vec<_> = (1..=6).map(|n| status_retry_delay(n).as_secs()).collect();
+        assert_eq!(delays, [4, 8, 16, 30, 30, 30]);
+        assert_eq!(status_retry_delay(u32::MAX), Duration::from_secs(30));
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn failing_health_endpoint_backs_off_while_jobs_keep_polling() {
+        // The Linux test uses real HTTP against a local fixture. No Windows
+        // device calls or requests to a live Restora service are needed.
+        use std::sync::atomic::AtomicUsize;
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let jobs = Arc::new(AtomicUsize::new(0));
+        let writes = reports.clone();
+        let reads = jobs.clone();
+        let server = axum::Router::new()
+            .route(
+                "/print-agent/printers",
+                axum::routing::put(move || async move {
+                    writes.lock().unwrap().push(Instant::now());
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE
+                }),
+            )
+            .route(
+                "/print-agent/jobs",
+                axum::routing::get(move || async move {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!([]))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let serving = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let agent = Arc::new(Agent::new());
+        *agent.config.lock().unwrap() = Some(Config {
+            api,
+            token: "fixture-only".into(),
+            branch_id: None,
+        });
+        agent.set_windows_printers(vec![crate::printer_state::WinPrinter {
+            name: "Kitchen".into(),
+            port: "USB001".into(),
+            jobs: 0,
+            status: 0,
+            attributes: 0,
+        }]);
+
+        let reporter = tokio::spawn(monitor_printers(agent.clone()));
+        let poller = tokio::spawn(run(agent));
+        tokio::time::timeout(Duration::from_secs(13), async {
+            loop {
+                if reports.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        {
+            let timestamps = reports.lock().unwrap();
+            assert!(timestamps[1] - timestamps[0] >= Duration::from_secs(4));
+        }
+        assert!(jobs.load(Ordering::SeqCst) >= 2);
+        reporter.abort();
+        poller.abort();
+        serving.abort();
+    }
+
     #[test]
     fn reporting_revision_ignores_timestamp_but_not_status() {
         use crate::printer_state::{PrinterHealth, PrinterState, Source};
@@ -466,6 +628,17 @@ mod tests {
             None,
         );
         assert_eq!(first, second);
+        assert_ne!(
+            first,
+            printer_fingerprint(
+                &names,
+                &[PrinterHealth {
+                    port: "USB002".into(),
+                    ..status.clone()
+                }],
+                None
+            )
+        );
         let third = printer_fingerprint(
             &names,
             &[PrinterHealth {
@@ -504,7 +677,8 @@ mod tests {
             )
         );
         assert!(!report_due(&first, &second, Duration::from_secs(30)));
-        assert!(report_due(&first, &second, Duration::from_secs(300)));
+        assert!(!report_due(&first, &second, Duration::from_secs(44)));
+        assert!(report_due(&first, &second, Duration::from_secs(45)));
         assert!(report_due(&first, &third, Duration::from_secs(1)));
     }
 
