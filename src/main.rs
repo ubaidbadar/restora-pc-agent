@@ -84,7 +84,9 @@ fn launched_at_startup() -> bool {
 
 fn main() {
     #[cfg(windows)]
-    let embedded_pid = match embedded_parent(&std::env::args().collect::<Vec<_>>()) {
+    let args = std::env::args().collect::<Vec<_>>();
+    #[cfg(windows)]
+    let embedded_pid = match embedded_parent(&args) {
         Ok(pid) => pid,
         Err(message) => {
             eprintln!("{message}");
@@ -102,7 +104,25 @@ fn main() {
         exit_with_parent(parent);
     }
     #[cfg(windows)]
-    let interactive = embedded_pid.is_none() && !launched_at_startup();
+    let interactive = embedded_pid.is_none()
+        && !launched_at_startup()
+        && !args.iter().any(|arg| arg == "--headless");
+    #[cfg(all(windows, not(feature = "store")))]
+    if interactive {
+        let remove = args.iter().any(|arg| arg == "--remove-managed-pwa");
+        let install = args.iter().any(|arg| arg == "--install-managed-pwa");
+        if remove && install {
+            tracing::error!("Choose only one managed PWA maintenance command");
+            std::process::exit(2);
+        }
+        if remove || install {
+            if let Err(error) = managed_pwa::configure(install) {
+                tracing::error!("Could not update the Restora managed Edge PWA policy: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
 
     // The Restora pages allowed to call the agent; RESTORA_ORIGINS (comma separated) replaces them.
     let origins = std::env::var("RESTORA_ORIGINS")
@@ -148,6 +168,10 @@ fn main() {
     if interactive {
         // Portable builds retain the user's existing Start-with-Windows opt-out. Store builds use StartupTask.
         startup::ensure_autostart();
+        #[cfg(not(feature = "store"))]
+        if let Err(error) = managed_pwa::ensure_installed() {
+            tracing::warn!("Restora managed Edge PWA provisioning skipped: {error}");
+        }
         pwa::open(
             &local::app_url(),
             if paired {
@@ -170,6 +194,9 @@ fn main() {
     #[cfg(not(windows))]
     runtime.block_on(tokio::signal::ctrl_c()).ok();
 }
+
+#[cfg(all(windows, not(feature = "store")))]
+mod managed_pwa;
 
 #[cfg(all(test, windows))]
 mod embedded_tests {
