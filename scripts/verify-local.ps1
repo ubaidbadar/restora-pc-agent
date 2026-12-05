@@ -23,6 +23,7 @@ try {
         Invoke-Cargo -Arguments @('build', '--release', '--locked')
         $exe = Join-Path $root 'target/release/restora-pc-agent.exe'
         if (-not (Test-Path $exe)) { throw "Expected Windows executable not found: $exe" }
+        & (Join-Path $PSScriptRoot 'assert-windows-runtime.ps1') -Executable $exe
         $hash = Get-FileHash -Algorithm SHA256 -Path $exe
         Write-Host "Release executable: $exe"
         Write-Host "SHA256: $($hash.Hash)"

@@ -14,7 +14,7 @@
   "Badar Digital" account (seller ID 97202990), checked 2026-11-09:
     Identity Name: BadarDigital.RestoraPrint  [CONFIRMED 2026-11-09 — dashboard name is Restora Agent, package identity unchanged]
     Publisher:     CN=72D821D7-890E-4CCA-94D2-675D84F355AA
-    Version:       0.1.21.0 (release candidate; Cargo.toml uses 0.1.21).
+    Version:       0.1.23.0 (release candidate; Cargo.toml uses 0.1.23).
   Keep the Store manifest, MSIX workflow and Cargo package version in sync.
   They MUST match the Partner Center product identity exactly, or the
   Store submission will reject the package.
@@ -44,7 +44,7 @@
   <Identity
     Name="BadarDigital.RestoraPrint"
     Publisher="CN=72D821D7-890E-4CCA-94D2-675D84F355AA"
-    Version="0.1.21.0"
+    Version="0.1.23.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
