@@ -8,8 +8,6 @@ mod escpos;
 mod launch;
 mod local;
 mod logo;
-#[cfg(all(windows, not(feature = "store")))]
-mod managed_pwa;
 mod printers;
 #[cfg(windows)]
 mod pwa;
@@ -196,6 +194,9 @@ fn main() {
     #[cfg(not(windows))]
     runtime.block_on(tokio::signal::ctrl_c()).ok();
 }
+
+#[cfg(all(windows, not(feature = "store")))]
+mod managed_pwa;
 
 #[cfg(all(test, windows))]
 mod embedded_tests {
